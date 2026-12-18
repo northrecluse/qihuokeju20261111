@@ -1,1 +1,108 @@
 
+name: QHKCH Futures Position Fetcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: '起始日期 (YYYYMMDD)'
+        required: false
+        default: '20240101'
+      end_date:
+        description: '结束日期 (YYYYMMDD 或 today)'
+        required: false
+        default: 'today'
+      skip_random_delay:
+        description: '手动触发是否跳过 0-30 分钟随机延迟 (true/false)'
+        required: false
+        default: 'true'
+  schedule:
+    # 北京时间 16:30 = UTC 08:30；随后在步骤内随机延迟 0~1800 秒 -> 16:30-17:00 随机启动
+    - cron: '30 8 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qhkch-fetch-pipeline
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 195
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python & Playwright dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install openpyxl pandas chinese-calendar ddddocr playwright
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Random start delay (16:30 - 17:00 BJT)
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.skip_random_delay }}" = "true" ]; then
+            echo "Manual dispatch with skip_random_delay=true, starting immediately."
+            exit 0
+          fi
+          DELAY=$((RANDOM % 1801))
+          echo "Sleeping ${DELAY}s for random start within 16:30-17:00 BJT..."
+          sleep "${DELAY}"
+
+      - name: Restore cookies if provided
+        shell: bash
+        env:
+          QHKCH_COOKIES_JSON: ${{ secrets.QHKCH_COOKIES_JSON }}
+        run: |
+          if [ -n "${QHKCH_COOKIES_JSON:-}" ] && [ ! -f "cookies.json" ]; then
+            printf '%s' "$QHKCH_COOKIES_JSON" > "cookies.json"
+            echo "Restored cookies.json from secret."
+          fi
+
+      - name: Run main.py (up to ~3h)
+        shell: bash
+        env:
+          QHKCH_USER: ${{ secrets.QHKCH_USER }}
+          QHKCH_PWD: ${{ secrets.QHKCH_PWD }}
+          QHKCH_HEADLESS: 'false'
+          QHKCH_MAX_SECONDS: '10200'
+          TZ: Asia/Shanghai
+        run: |
+          START_D="${{ inputs.start_date || '20240101' }}"
+          END_D="${{ inputs.end_date || 'today' }}"
+          if [ "$END_D" = "today" ]; then
+            END_D="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          fi
+          xvfb-run -a python main.py --range "${START_D}-${END_D}" --max-hours 3
+
+      - name: Commit and push updated data & checkpoint
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A "龙虎榜数据_长期历史汇总/" "variety_listing_dates.json" 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "No data changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore(data): update qhkch positions $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+          BRANCH_NAME="${GITHUB_REF_NAME:-main}"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin "${BRANCH_NAME}" && git push origin "${BRANCH_NAME}" && break
+            echo "Push retry ${i}..."
+            sleep $((RANDOM % 10 + 5))
+          done
